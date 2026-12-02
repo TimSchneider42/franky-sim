@@ -71,6 +71,15 @@ def main() -> None:
         help="Force the server to bind to this hostname instead of auto-selecting a loopback "
         "address.",
     )
+    parser.add_argument(
+        "--robot-server-version",
+        type=int,
+        choices=franky_sim.FrankaRobotServer.SUPPORTED_VERSIONS,
+        default=None,
+        help="Robot server version to emulate. Clients with a libfranka version that does not "
+        "match are rejected, like a real robot would do. By default, the server speaks the "
+        "version of the connecting client.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -88,7 +97,7 @@ def main() -> None:
         "visualization"
     )
 
-    server_kwargs = {}
+    server_kwargs = {"robot_server_version": args.robot_server_version}
     if args.hostname is not None:
         server_kwargs["hostname_candidates"] = [args.hostname]
 

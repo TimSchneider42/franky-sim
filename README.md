@@ -42,6 +42,26 @@ franky-sim --simulator genesis  # use Genesis backend
 
 Connect your libfranka/franky client to the IP printed by the program (`127.0.0.1` if the port is available).
 
+### Robot server versions
+
+`franky-sim` supports Robot Server versions 3 to 10 (libfranka 0.5.0 and newer) and Gripper Server version 3, i.e., all versions [franky](https://github.com/TimSchneider42/franky) provides wheels for.
+By default, the server speaks whichever version the connecting client uses, so any of these libfranka versions works out of the box.
+To emulate a robot with a specific server version, which rejects clients with a different version like a real robot does, pass `--robot-server-version` (or `robot_server_version=` to `SimulationServer`):
+
+```bash
+franky-sim --robot-server-version 5
+```
+
+To install franky for a specific server version, see the [franky documentation](https://timschneider42.github.io/franky/getting-started/installation.html), e.g.:
+
+```bash
+pip install franky-control --extra-index-url "https://timschneider42.github.io/franky/whl/by-robot-server-version/5/"
+```
+
+libfranka versions before 0.18 (Robot Server versions < 10) download a compiled model library from the robot to compute kinematics and dynamics.
+`franky-sim` ships this library for Linux x86_64 and ARM64 clients.
+When running from a source checkout, it is compiled on first use and cached in `~/.cache/franky-sim`, which requires a C compiler for the client's platform (e.g., `gcc`, or `aarch64-linux-gnu-gcc` for ARM64 clients of an x86_64 server).
+
 ### Embedded server
 
 ```python
@@ -183,7 +203,7 @@ More examples are available in the [`examples/`](examples/) directory.
 ## Limitations
 `franky-sim` does not enforce safety limits on joint positions, velocities, or torques and generally does not produce control errors. Hence, it is not guaranteed that controllers that work in simulation will also work on real hardware.
 
-Furthermore, `franky-sim` only supports Robot Server version 10 and Gripper Server version 3. No older versions are supported.
+Clients older than libfranka 0.18 are only supported on Linux, as the model library they download from the robot is only provided for Linux.
 
 ## Credits
 

@@ -15,7 +15,7 @@ from .franka_gripper_protocol import (
     GripperState,
     GripperStopCommand,
 )
-from .franka_server import BaseCommand, FrankaServer
+from .franka_server import FrankaServer
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,7 @@ class FrankaGripperServer(FrankaServer):
             3,
             command_type_struct="H",
             state_message_id_type_struct="I",
+            status_type_struct="H",
         )
         self._robot = robot
         self._hostname = hostname
@@ -146,13 +147,11 @@ class FrankaGripperServer(FrankaServer):
         self._pending_command_id = None
         self._pending_tcp_socket = None
         self._pending_command_type = None
-        BaseCommand.send_response(
-            tcp_socket,
+        self.send_response(
             GripperCommand.kStop,
             command_id,
             GripperCommandStatus.kSuccess,
-            command_type_struct="H",
-            status_type_struct="H",
+            client_socket=tcp_socket,
         )
 
     def _check_motion_state(self) -> None:
@@ -193,13 +192,11 @@ class FrankaGripperServer(FrankaServer):
         self._settling_steps = 0
 
         if self._pending_command_id is not None and self._pending_tcp_socket is not None:
-            BaseCommand.send_response(
-                self._pending_tcp_socket,
+            self.send_response(
                 self._pending_command_type,
                 self._pending_command_id,
                 status,
-                command_type_struct="H",
-                status_type_struct="H",
+                client_socket=self._pending_tcp_socket,
             )
         self._pending_command_id = None
         self._pending_tcp_socket = None

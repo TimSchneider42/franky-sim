@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import struct
 from dataclasses import dataclass
+from typing import Optional
 
 from .franka_robot_protocol import (
+    LATEST_ROBOT_PROTOCOL_VERSION,
+    ROBOT_PROTOCOL_VERSIONS,
     RobotMode,
+    RobotProtocolVersion,
     StateControllerMode,
     StateMotionGeneratorMode,
 )
@@ -196,76 +201,83 @@ class FrankaRobotState:
         """Returns a new instance with the specified fields replaced."""
         return dataclasses.replace(self, **kwargs)
 
-    def pack_state(self) -> bytes:
-        """Pack robot state into binary format for UDP transmission"""
-        parts = [
-            struct.pack("<16f", *self.O_T_EE),
-            struct.pack("<16f", *self.O_T_EE_d),
-            struct.pack("<16f", *self.F_T_EE),
-            struct.pack("<16f", *self.EE_T_K),
-            struct.pack("<16f", *self.F_T_NE),
-            struct.pack("<16f", *self.NE_T_EE),
-            struct.pack("<f", self.m_ee),
-            struct.pack("<9f", *self.I_ee),
-            struct.pack("<3f", *self.F_x_Cee[:3]),
-            struct.pack("<f", self.m_load),
-            struct.pack("<9f", *self.I_load),
-            struct.pack("<3f", *self.F_x_Cload[:3]),
-            struct.pack("<2f", *self.elbow),
-            struct.pack("<2f", *self.elbow_d),
-            struct.pack("<7f", *self.tau_J),
-            struct.pack("<7f", *self.tau_J_d),
-            struct.pack("<7f", *self.dtau_J),
-            struct.pack("<7f", *self.q),
-            struct.pack("<7f", *self.q_d),
-            struct.pack("<7f", *self.dq),
-            struct.pack("<7f", *self.dq_d),
-            struct.pack("<7f", *self.ddq_d),
-            struct.pack("<7f", *self.joint_contact),
-            struct.pack("<6f", *self.cartesian_contact),
-            struct.pack("<7f", *self.joint_collision),
-            struct.pack("<6f", *self.cartesian_collision),
-            struct.pack("<7f", *self.tau_ext_hat_filtered),
-            struct.pack("<6f", *self.O_F_ext_hat_K),
-            struct.pack("<6f", *self.K_F_ext_hat_K),
-            struct.pack("<6f", *self.O_dP_EE_d),
-            struct.pack("<3f", *self.O_ddP_O[:3]),
-            struct.pack("<2f", *self.elbow_c),
-            struct.pack("<2f", *self.delbow_c),
-            struct.pack("<2f", *self.ddelbow_c),
-            struct.pack("<16f", *self.O_T_EE_c),
-            struct.pack("<6f", *self.O_dP_EE_c),
-            struct.pack("<6f", *self.O_ddP_EE_c),
-            struct.pack("<7f", *self.theta),
-            struct.pack("<7f", *self.dtheta),
-            struct.pack("<18f", *self.accelerometer_top),
-            struct.pack("<18f", *self.accelerometer_bottom),
-            struct.pack(
-                "<B",
-                (
-                    self.motion_generator_mode.value
-                    if isinstance(self.motion_generator_mode, StateMotionGeneratorMode)
-                    else self.motion_generator_mode
-                ),
-            ),
-            struct.pack(
-                "<B",
-                (
-                    self.controller_mode.value
-                    if isinstance(self.controller_mode, StateControllerMode)
-                    else self.controller_mode
-                ),
-            ),
-            struct.pack("<41B", *(1 if e else 0 for e in self.errors)),
-            struct.pack("<41B", *(1 if r else 0 for r in self.reflex_reason)),
-            struct.pack(
-                "<B",
-                (
-                    self.robot_mode.value
-                    if isinstance(self.robot_mode, RobotMode)
-                    else self.robot_mode
-                ),
-            ),
-            struct.pack("<f", self.control_command_success_rate),
+    def pack_state(self, protocol: Optional[RobotProtocolVersion] = None) -> bytes:
+        """
+        Pack robot state into binary format for UDP transmission (without the message ID).
+
+        Args:
+            protocol: Protocol version determining the layout. Defaults to the latest version.
+        """
+        if protocol is None:
+            protocol = ROBOT_PROTOCOL_VERSIONS[LATEST_ROBOT_PROTOCOL_VERSION]
+        fields = _state_fields(protocol)
+        values = []
+        for name, size in fields:
+            value = getattr(self, name)
+            values.extend(value[:size] if isinstance(value, tuple) else (value,))
+        tail = [
+            int(self.motion_generator_mode),
+            int(self.controller_mode),
+            *(bool(e) for e in self.errors[: protocol.num_errors]),
+            *(bool(r) for r in self.reflex_reason[: protocol.num_errors]),
+            int(self.robot_mode),
+            self.control_command_success_rate,
         ]
-        return b"".join(parts)
+        return _state_struct(protocol).pack(*values, *tail)
+
+
+@functools.lru_cache(maxsize=None)
+def _state_fields(protocol: RobotProtocolVersion) -> tuple[tuple[str, int], ...]:
+    fields = [("O_T_EE", 16), ("O_T_EE_d", 16), ("F_T_EE", 16), ("EE_T_K", 16)]
+    if protocol.has_ne_frames:
+        fields += [("F_T_NE", 16), ("NE_T_EE", 16)]
+    fields += [
+        ("m_ee", 1),
+        ("I_ee", 9),
+        ("F_x_Cee", 3),
+        ("m_load", 1),
+        ("I_load", 9),
+        ("F_x_Cload", 3),
+        ("elbow", 2),
+        ("elbow_d", 2),
+        ("tau_J", 7),
+        ("tau_J_d", 7),
+        ("dtau_J", 7),
+        ("q", 7),
+        ("q_d", 7),
+        ("dq", 7),
+        ("dq_d", 7),
+        ("ddq_d", 7),
+        ("joint_contact", 7),
+        ("cartesian_contact", 6),
+        ("joint_collision", 7),
+        ("cartesian_collision", 6),
+        ("tau_ext_hat_filtered", 7),
+        ("O_F_ext_hat_K", 6),
+        ("K_F_ext_hat_K", 6),
+        ("O_dP_EE_d", 6),
+    ]
+    if protocol.has_O_ddP_O:
+        fields.append(("O_ddP_O", 3))
+    fields += [
+        ("elbow_c", 2),
+        ("delbow_c", 2),
+        ("ddelbow_c", 2),
+        ("O_T_EE_c", 16),
+        ("O_dP_EE_c", 6),
+        ("O_ddP_EE_c", 6),
+        ("theta", 7),
+        ("dtheta", 7),
+    ]
+    if protocol.has_accelerometers:
+        fields += [("accelerometer_top", 18), ("accelerometer_bottom", 18)]
+    return tuple(fields)
+
+
+@functools.lru_cache(maxsize=None)
+def _state_struct(protocol: RobotProtocolVersion) -> struct.Struct:
+    """Struct of research_interface::robot::RobotState without the leading message ID."""
+    real = "f" if protocol.float_state else "d"
+    num_reals = sum(size for _, size in _state_fields(protocol))
+    n_err = protocol.num_errors
+    return struct.Struct(f"<{num_reals}{real} B B {n_err}? {n_err}? B {real}")

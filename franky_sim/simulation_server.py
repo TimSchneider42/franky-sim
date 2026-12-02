@@ -30,14 +30,25 @@ class LocalHostnames:
 
 
 class SimulationServer:
-    """Ties a BaseSimulator to one FrankaRobotServer per robot and runs the control loop."""
+    """
+    Ties a BaseSimulator to one FrankaRobotServer per robot and runs the control loop.
+
+    Args:
+        sim: The simulator.
+        hostname_candidates: Hostnames the robot servers try to bind to, in order.
+        robot_server_version: Robot server version to emulate (see
+            FrankaRobotServer.SUPPORTED_VERSIONS). If None (default), each robot server speaks
+            the version of the connecting client.
+    """
 
     def __init__(
         self,
         sim: BaseSimulator,
         hostname_candidates: Iterable[str] = LocalHostnames(),
+        robot_server_version: Optional[int] = None,
     ):
         self._hostname_candidates = hostname_candidates
+        self._robot_server_version = robot_server_version
         self.sim: BaseSimulator = sim
         self.robot_servers: list[FrankaRobotServer] = []
         self.running: bool = False
@@ -52,7 +63,11 @@ class SimulationServer:
     def init(self) -> None:
         """Create and bind a FrankaRobotServer for each robot, then start the simulation."""
         for robot in self.sim.robots:
-            rs = FrankaRobotServer(robot, self._remaining_hostname_candidates)
+            rs = FrankaRobotServer(
+                robot,
+                self._remaining_hostname_candidates,
+                robot_server_version=self._robot_server_version,
+            )
             rs.init()
             self.robot_servers.append(rs)
 

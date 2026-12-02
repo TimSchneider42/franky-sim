@@ -7,7 +7,7 @@ import struct
 import typing
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional, Type
+from typing import Any, Callable, Iterable, Optional, Type
 
 logger = logging.getLogger(__name__)
 
@@ -58,12 +58,12 @@ class MessageReceiver:
     def __init__(
         self,
         sock: socket.socket,
-        command_map: Mapping[int, Any],
+        decode_command: Callable[[int], Any],
         command_type_struct: str = "I",
     ):
         self.__receiver = NonBlockingReceiver(sock)
         self.__current_header = None
-        self.__command_map = command_map
+        self.__decode_command = decode_command
         self.__command_type_struct = command_type_struct
 
     def receive(self) -> tuple[Optional[MessageHeader], Optional[bytes]]:
@@ -74,7 +74,7 @@ class MessageReceiver:
             if header_data:
                 self.__current_header = MessageHeader.from_bytes(
                     header_data,
-                    self.__command_map,
+                    self.__decode_command,
                     command_type_struct=self.__command_type_struct,
                 )
                 payload_size = self.__current_header.payload_size
@@ -103,27 +103,33 @@ class MessageHeader:
     All messages begin with this 12-byte header.
     """
 
-    command: enum.IntEnum  # Command type (uint32)
+    command: Any  # Decoded command type, or the raw command ID if it is unknown
     command_id: int  # Unique command identifier (uint32)
-    payload_size: int  # Total message size including header (uint32)
+    payload_size: int  # Size of the payload following the header
+    wire_command: int = -1  # Command type as transmitted
 
     @classmethod
     def from_bytes(
-        cls, data: bytes, command_map: Mapping[int, Any], command_type_struct: str = "I"
+        cls,
+        data: bytes,
+        decode_command: Callable[[int], Any],
+        command_type_struct: str = "I",
     ) -> "MessageHeader":
         """Parse header from binary data using little-endian format"""
         command, command_id, size = struct.unpack(cls._get_struct_format(command_type_struct), data)
+        decoded = decode_command(command)
         return cls(
-            command_map[command],
+            decoded if decoded is not None else command,
             command_id,
             size - cls.get_header_size(command_type_struct),
+            command,
         )
 
-    def to_bytes(self, command_type_struct: str = "I") -> bytes:
+    def to_bytes(self, wire_command: int, command_type_struct: str = "I") -> bytes:
         """Convert header to binary format using little-endian"""
         return struct.pack(
             self._get_struct_format(command_type_struct),
-            self.command.value,
+            wire_command,
             self.command_id,
             self.get_header_size(command_type_struct) + self.payload_size,
         )
@@ -146,62 +152,14 @@ class BaseCommand(ABC):
 
     def reply(
         self,
+        server: "FrankaServer",
         status: typing.Union[enum.IntEnum, int],
         payload: bytes = b"",
-        command_type_struct: str = "I",
     ) -> None:
-        """Send a standard command response with status, padding, and an optional payload."""
-        self.send_response(
-            self.client_socket,
-            self.command_type,
-            self.command_id,
-            status,
-            payload,
-            command_type_struct=command_type_struct,
+        """Send a standard command response with status and an optional payload."""
+        server.send_response(
+            self.command_type, self.command_id, status, payload, client_socket=self.client_socket
         )
-
-    @classmethod
-    def send_response(
-        cls,
-        client_socket: "socket.socket",
-        command_type: enum.IntEnum,
-        command_id: int,
-        status: typing.Union[enum.IntEnum, int],
-        payload: bytes = b"",
-        command_type_struct: str = "I",
-        status_type_struct: str = "B",
-    ) -> None:
-        """
-        Send a standard command response with status, padding, and an optional payload without
-        instantiating a command.
-        """
-        try:
-            total_size = len(payload) + struct.calcsize(status_type_struct)
-            header = MessageHeader(command_type, command_id, total_size)
-            header_bytes = header.to_bytes(command_type_struct=command_type_struct)
-
-            status_name = status.name if hasattr(status, "name") else str(status)
-            status_value = status.value if hasattr(status, "value") else status
-
-            logger.debug(
-                f"Sending {command_type.name} response with status: {status_name} "
-                f"(value={status_value})"
-            )
-
-            message = header_bytes + struct.pack(f"<{status_type_struct}", status_value) + payload
-            if not payload:
-                logger.debug(f"Sending {command_type.name} response message: {message.hex()}")
-            else:
-                logger.debug(
-                    f"Sending {command_type.name} response message with {len(payload)} bytes "
-                    f"payload"
-                )
-            client_socket.sendall(message)
-            logger.info(
-                f"Sent {command_type.name} response: command_id={command_id}, status={status_name}"
-            )
-        except Exception as e:
-            logger.error(f"Error sending {command_type.name} response: {e}", exc_info=True)
 
     @classmethod
     def from_bytes(
@@ -232,30 +190,18 @@ class ConnectCommand(BaseCommand):
             return cls(command_id, client_socket, version, network_udp_port)
         raise ValueError("Payload too short for Connect command")
 
-    def handle(self, server: "FrankaServer", command_type_struct: str = "I"):
-        if server.udp_connected:
-            logger.warning("Received connect command but already connected.")
-            return
-
-        try:
-            header = MessageHeader(self.command_type, self.command_id, 8)
-            header_bytes = header.to_bytes(command_type_struct=command_type_struct)
-            response_data = struct.pack(
-                "<HH4x", ConnectStatus.kSuccess.value, server.library_version
-            )
-
-            try:
-                self.client_socket.sendall(header_bytes + response_data)
-            except BlockingIOError:
-                pass
-
-            server._setup_udp_connection(self.network_udp_port)
-        except Exception as e:
-            logger.error(f"Error handling Connect command: {e}")
+    def handle(self, server: "FrankaServer"):
+        server._handle_connect(self)
 
 
 class FrankaServer(ABC):
-    """Base class for a non-blocking TCP/UDP server implementing the libfranka wire protocol."""
+    """
+    Base class for a non-blocking TCP/UDP server implementing the libfranka wire protocol.
+
+    Subclasses that support multiple protocol versions override _select_version, which is called
+    with the version the client announces in its Connect request, and the command/status encoding
+    hooks (_decode_command, _encode_command, _encode_status).
+    """
 
     def __init__(
         self,
@@ -265,6 +211,7 @@ class FrankaServer(ABC):
         library_version: int,
         command_type_struct: str = "I",
         state_message_id_type_struct: str = "Q",
+        status_type_struct: str = "B",
     ):
         self.__hostname: str | None = None
         self.__hostname_candidates = hostname_candidates
@@ -288,6 +235,7 @@ class FrankaServer(ABC):
         self.__library_version = library_version
         self.__command_type_struct = command_type_struct
         self.__state_message_id_type_struct = state_message_id_type_struct
+        self.__status_type_struct = status_type_struct
 
     def init(self):
         """Bind the TCP server socket to the first available hostname candidate."""
@@ -350,6 +298,93 @@ class FrankaServer(ABC):
         self.__message_id = 0
         self._reset_state()
 
+    def _select_version(self, client_version: int) -> Optional[int]:
+        """
+        Return the protocol version to use for a client announcing client_version, or None if the
+        client is incompatible.
+        """
+        return client_version if client_version == self.__library_version else None
+
+    def _on_connect(self, version: int) -> None:
+        """Called after a client connected successfully with the given protocol version."""
+
+    def _decode_command(self, wire_command: int) -> Optional[enum.IntEnum]:
+        """Map a command ID received over the wire to a command type."""
+        return self.__command_type_map.get(wire_command)
+
+    def _encode_command(self, command: enum.IntEnum) -> int:
+        """Map a command type to the command ID sent over the wire."""
+        return command.value
+
+    def _encode_status(self, status: typing.Union[enum.IntEnum, int]) -> int:
+        """Map a response status to its value on the wire."""
+        return int(status)
+
+    def _handle_connect(self, cmd: ConnectCommand) -> None:
+        if self.udp_connected:
+            logger.warning("Received connect command but already connected.")
+            return
+
+        version = self._select_version(cmd.version)
+        if version is None:
+            logger.warning(
+                f"Rejecting client on port {self.__command_port}: incompatible library version "
+                f"(client version: {cmd.version}, server version: {self.__library_version})."
+            )
+            self.__send_connect_response(
+                cmd, ConnectStatus.kIncompatibleLibraryVersion, self.__library_version
+            )
+            return
+
+        self.__library_version = version
+        self._on_connect(version)
+        self.__send_connect_response(cmd, ConnectStatus.kSuccess, version)
+        self._setup_udp_connection(cmd.network_udp_port)
+
+    def __send_connect_response(
+        self, cmd: ConnectCommand, status: ConnectStatus, version: int
+    ) -> None:
+        payload = struct.pack(f"<{self.__status_type_struct}H", status.value, version)
+        header = MessageHeader(Command.kConnect, cmd.command_id, len(payload))
+        try:
+            cmd.client_socket.sendall(
+                header.to_bytes(Command.kConnect.value, self.__command_type_struct) + payload
+            )
+        except OSError as e:
+            logger.error(f"Error sending Connect response: {e}")
+
+    def send_response(
+        self,
+        command: enum.IntEnum,
+        command_id: int,
+        status: typing.Union[enum.IntEnum, int],
+        payload: bytes = b"",
+        client_socket: Optional[socket.socket] = None,
+    ) -> None:
+        """Send a command response consisting of a header, the status and an optional payload."""
+        sock = client_socket if client_socket is not None else self.__tcp_socket
+        if sock is None:
+            return
+        wire_command = (
+            self._encode_command(command) if isinstance(command, enum.Enum) else int(command)
+        )
+        status_name = status.name if isinstance(status, enum.Enum) else str(status)
+        try:
+            status_bytes = struct.pack(f"<{self.__status_type_struct}", self._encode_status(status))
+            header = MessageHeader(command, command_id, len(status_bytes) + len(payload))
+            message = (
+                header.to_bytes(wire_command, self.__command_type_struct) + status_bytes + payload
+            )
+            sock.sendall(message)
+            logger.info(
+                f"Sent {getattr(command, 'name', command)} response: command_id={command_id}, "
+                f"status={status_name}, payload={len(payload)} bytes"
+            )
+        except Exception as e:
+            logger.error(
+                f"Error sending {getattr(command, 'name', command)} response: {e}", exc_info=True
+            )
+
     def _setup_udp_connection(self, network_udp_port: int):
         self.__client_udp_port = network_udp_port
 
@@ -391,7 +426,7 @@ class FrankaServer(ABC):
                 self.__tcp_socket = client_sock
                 self.__tcp_receiver = MessageReceiver(
                     self.__tcp_socket,
-                    self.__command_type_map,
+                    self._decode_command,
                     command_type_struct=self.__command_type_struct,
                 )
                 self.__client_address = addr[0]
@@ -410,21 +445,28 @@ class FrankaServer(ABC):
                 logger.warning("Received command before connect.")
                 return
 
-            command_class = self.__command_class_map.get(header.command)
+            # Unknown command IDs are kept as plain ints, which must not match IntEnum keys
+            command_class = (
+                self.__command_class_map.get(header.command)
+                if isinstance(header.command, enum.Enum)
+                else None
+            )
             if command_class:
                 cmd = command_class.from_bytes(payload or b"", header.command_id, self.__tcp_socket)
-                if isinstance(cmd, ConnectCommand):
-                    cmd.handle(self, command_type_struct=self.__command_type_struct)
-                else:
-                    cmd.handle(self)
+                cmd.handle(self)
             else:
-                logger.warning(f"Unhandled command: {Command(header.command).name}")
+                # Reject unknown commands, so that the client does not wait for a response forever
+                logger.warning(
+                    f"Unhandled command: {getattr(header.command, 'name', header.command)} "
+                    f"(wire ID {header.wire_command}), rejecting it."
+                )
+                self.send_response(header.wire_command, header.command_id, 1)
 
     def _process_udp_commands(self) -> bool:
         if not self.udp_connected:
             return False
 
-        expected_size = 8 + (7 * 8 + 7 * 8 + 16 * 8 + 6 * 8 + 2 * 8 + 1 + 1) + (7 * 8 + 1)
+        expected_size = self._udp_command_size()
 
         while True:
             data = self.__udp_receiver.receive(expected_size)
@@ -449,6 +491,10 @@ class FrankaServer(ABC):
     @abstractmethod
     def _get_state_bytes(self):
         pass
+
+    def _udp_command_size(self) -> int:
+        """Size of a UDP command datagram sent by the client."""
+        return 0
 
     def _reset_state(self):
         pass
@@ -482,5 +528,9 @@ class FrankaServer(ABC):
         return self.__hostname
 
     @property
-    def library_version(self):
+    def library_version(self) -> int:
+        """Protocol version of the current client connection (or the default version)."""
         return self.__library_version
+
+    def _set_library_version(self, version: int) -> None:
+        self.__library_version = version
