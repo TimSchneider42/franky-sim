@@ -31,7 +31,16 @@ jobs:
         python-version: '3.11'
 
     - name: Install build tools
-      run: python -m pip install build
+      run: |
+        python -m pip install build -e .
+        sudo apt-get update
+        sudo apt-get install -y gcc gcc-aarch64-linux-gnu
+
+    - name: Build model libraries
+      # Served to clients with libfranka < 0.18, which download the robot model from the robot
+      run: |
+        python -m franky_sim.model_library --arch x64 --cc gcc
+        python -m franky_sim.model_library --arch arm64 --cc aarch64-linux-gnu-gcc
 
     - name: Build package
       run: python -m build

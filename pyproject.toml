@@ -53,10 +53,12 @@ examples = [
 ]
 
 [tool.setuptools]
-packages = ["franky_sim"]
+packages = ["franky_sim", "franky_sim.model_library"]
 
 [tool.setuptools.package-data]
 "franky_sim" = ["assets/*.urdf", "assets/meshes/**/*", "assets/NOTICE"]
+# Model library for libfranka < 0.18 clients (prebuilt binaries are created by the publish workflow)
+"franky_sim.model_library" = ["fcimodels.c", "prebuilt/*.so"]
 
 [tool.black]
 line-length = 100
