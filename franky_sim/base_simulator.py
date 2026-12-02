@@ -420,7 +420,8 @@ class BaseRobot(ABC):
         """Return the TCP pose (SE3) for joint configuration q."""
         pin.forwardKinematics(self.__model, self.__data, np.array(q))
         pin.updateFramePlacements(self.__model, self.__data)
-        return self.__data.oMf[self.__tcp_frame_id]
+        # Copy, as oMf holds references into data that the next kinematics call overwrites
+        return self.__data.oMf[self.__tcp_frame_id].copy()
 
     def d_kinematics(self, q: np.ndarray, dq: np.ndarray) -> np.ndarray:
         """Return the TCP spatial velocity (6D) for configuration q and joint velocities dq."""
