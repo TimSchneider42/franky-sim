@@ -160,7 +160,7 @@ class FrankaRobotState:
     F_x_Cload: tuple[float, ...] = (0.0,) * 3
     O_F_ext_hat_K: tuple[float, ...] = (0.0,) * 6
     O_dP_EE_d: tuple[float, ...] = (0.0,) * 6
-    O_ddP_O: tuple[float, ...] = (0.0,) * 3
+    O_ddP_O: tuple[float, ...] = (0.0, 0.0, -9.81)
     elbow_c: tuple[float, ...] = (0.0,) * 2
     delbow_c: tuple[float, ...] = (0.0,) * 2
     ddelbow_c: tuple[float, ...] = (0.0,) * 2
